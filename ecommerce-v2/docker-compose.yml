@@ -1,0 +1,332 @@
+# =====================================================================
+# المتطلب الخامس: إعدادات مشتركة للنسخ الثلاث من التطبيق (YAML anchors)
+# =====================================================================
+x-ecommerce-env: &ecommerce-env
+  DB_URL: "jdbc:postgresql://db:5432/ecommerce"
+  DB_USER: "ecommerce"
+  DB_PASSWORD: "ecommerce_pw"
+  JWT_SECRET: "${JWT_SECRET:-change-this-to-a-long-random-secret-at-least-32-chars}"   # الأفضل: export JWT_SECRET=... قبل التشغيل
+  ADMIN_USERNAME: "admin"
+  ADMIN_PASSWORD: "Admin@12345"
+  INVENTORY_GRPC_HOST: "warehouse"
+  INVENTORY_GRPC_PORT: "9090"
+  INVENTORY_GRPC_TIMEOUT_MS: "2000"
+  INVENTORY_RELEASE_RETRY_MS: "10000"
+  # ---- المتطلب الثالث (القيم هنا = "بعد التحسين"؛ docker-compose.before.yml يطفئها للقياس) ----
+  DB_PERF_INDEXES: "true"
+  BATCH_FETCH_SIZE: "100"
+  DB_REPLICA_URL: "jdbc:postgresql://db-replica:5432/ecommerce"
+  REDIS_ENABLED: "true"
+  REDIS_HOST: "redis"
+  CACHE_ENABLED: "true"
+  ETAG_ENABLED: "true"
+  HIBERNATE_STATS: "${HIBERNATE_STATS:-false}"   # true => عدد الاستعلامات لكل طلب في السجل (إثبات N+1)
+  LOG_DB_ROUTE: "${LOG_DB_ROUTE:-info}"          # debug => يطبع PRIMARY/REPLICA لكل اتصال
+  # ---- المتطلب الرابع ----
+  MESSAGING_ENABLED: "true"
+  RABBITMQ_HOST: "rabbitmq"
+  RABBITMQ_USER: "ecommerce"
+  RABBITMQ_PASSWORD: "ecommerce_pw"
+  # ---- المتطلب الخامس ----
+  JAVA_TOOL_OPTIONS: "-Xmx384m"                   # 3 نسخ على نفس الجهاز: نحدّ ذاكرة كل واحدة
+  SERVER_SHUTDOWN: "graceful"                      # docker stop => تكمل الطلبات الجارية ثم تغلق
+  FORWARD_HEADERS_STRATEGY: "native"               # IP العميل الحقيقي من X-Forwarded-For (يضعه Nginx)
+  LOGIN_ATTEMPTS_STORE: "redis"                    # عدّاد محاولات الدخول مشترك بين النسخ
+
+x-ecommerce-deps: &ecommerce-deps
+  db:
+    condition: service_healthy
+  db-replica:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
+  warehouse:
+    condition: service_started
+  rabbitmq:
+    condition: service_healthy
+
+x-ecommerce-app: &ecommerce-app
+  build: .
+  image: ecommerce-app:local       # صورة واحدة تُبنى مرة وتشغّلها النسخ الثلاث
+  volumes:
+    - uploads:/app/data            # صور المنتجات: volume واحد مشترك بين النسخ الثلاث (وإلا تظهر الصورة في نسخة وتختفي في أخرى)
+  # لا ports: النسخ لا تُفتح للخارج، كل الطلبات تمر عبر Nginx
+  healthcheck:
+    # جاهزة = ترد HTTP 200 (bash موجود في الصورة، ولا حاجة لـ curl)
+    test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080 && printf \"GET /api/v1/instance HTTP/1.0\\r\\n\\r\\n\" >&3 && head -1 <&3 | grep -q 200'"]
+    interval: 5s
+    timeout: 5s
+    retries: 30
+    start_period: 120s
+
+services:
+  # ---------- قاعدة بيانات التطبيق الأساسي (primary: كل الكتابات) ----------
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ecommerce
+      POSTGRES_USER: ecommerce
+      POSTGRES_PASSWORD: ecommerce_pw
+    # المتطلب الثالث: نسمح لنسخة القراءة بالاتصال لأخذ الـ WAL (streaming replication).
+    # ملف pg_hba يُكتب في /tmp عند كل تشغيل، فيعمل حتى مع volume موجود مسبقاً (لا حاجة لحذف البيانات).
+    command:
+      - sh
+      - -c
+      - |
+        printf '%s\n' 'local all all trust' 'host all all 127.0.0.1/32 trust' 'host all all ::1/128 trust' \
+          'host all all all scram-sha-256' 'host replication all all scram-sha-256' > /tmp/pg_hba.conf
+        exec docker-entrypoint.sh postgres -c hba_file=/tmp/pg_hba.conf -c wal_level=replica -c max_wal_senders=5
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ecommerce -d ecommerce"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ---------- نسخة القراءة (Read Replica): نسخة حيّة من db للقراءة فقط ----------
+  # أول تشغيل: تنسخ db كاملة بـ pg_basebackup، ثم تبقى تستقبل التغييرات لحظياً (hot standby).
+  db-replica:
+    image: postgres:16-alpine
+    user: postgres
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: ecommerce_pw
+    entrypoint:
+      - sh
+      - -c
+      - |
+        if [ ! -s "$$PGDATA/PG_VERSION" ]; then
+          echo "replica: cloning primary with pg_basebackup ..."
+          pg_basebackup -h db -U ecommerce -D "$$PGDATA" -X stream -R
+          chmod 700 "$$PGDATA"
+        fi
+        exec postgres -c hot_standby=on
+    volumes:
+      - pgdata_replica:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h localhost -U ecommerce -d ecommerce"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # ---------- Redis: التخزين المؤقت (حد أقصى للذاكرة + حذف الأقدم استعمالاً عند الامتلاء) ----------
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ---------- قاعدة بيانات المستودع (خاصة بخدمة المستودع فقط) ----------
+  inventory-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: inventory
+      POSTGRES_USER: inventory
+      POSTGRES_PASSWORD: inventory_pw
+    volumes:
+      - inventory_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U inventory -d inventory"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ---------- خدمة المستودع: Laravel + gRPC (لغة وإطار مختلفان عن التطبيق) ----------
+  warehouse:
+    build:
+      context: .
+      dockerfile: warehouse/Dockerfile
+    restart: unless-stopped   # المتطلب الخامس: إن توقفت خدمة المستودع لأي سبب تعود وحدها
+    depends_on:
+      inventory-db:
+        condition: service_healthy
+    environment:
+      DB_CONNECTION: pgsql
+      DB_HOST: inventory-db
+      DB_PORT: "5432"
+      DB_DATABASE: inventory
+      DB_USERNAME: inventory
+      DB_PASSWORD: inventory_pw
+      SESSION_DRIVER: array
+      CACHE_STORE: array
+      QUEUE_CONNECTION: sync
+    expose:
+      - "9090"   # gRPC: داخل شبكة Docker فقط (لا يُفتح للخارج)
+
+  # ---------- المتطلب الخامس: 3 نسخ من التطبيق خلف Nginx ----------
+  # app1 تقلع أولاً، وapp2/app3 بعد أن تصبح جاهزة: Hibernate (ddl-auto=update) لا يحتمل 3 نسخ
+  # تنشئ الجداول في نفس اللحظة على قاعدة جديدة.
+  app1:
+    <<: *ecommerce-app
+    depends_on: *ecommerce-deps
+    environment:
+      <<: *ecommerce-env
+      INSTANCE_NAME: "app1"
+
+  app2:
+    <<: *ecommerce-app
+    depends_on:
+      <<: *ecommerce-deps
+      app1:
+        condition: service_healthy
+    environment:
+      <<: *ecommerce-env
+      INSTANCE_NAME: "app2"
+
+  app3:
+    <<: *ecommerce-app
+    depends_on:
+      <<: *ecommerce-deps
+      app1:
+        condition: service_healthy
+    environment:
+      <<: *ecommerce-env
+      INSTANCE_NAME: "app3"
+
+  # ---------- موزّع الحمل: Nginx (least_conn) ----------
+  # المنفذ 8080 من الخارج كما كان، فكل الروابط والسكربتات السابقة تعمل كما هي
+  nginx:
+    image: nginx:1.28-alpine
+    depends_on:
+      app1:
+        condition: service_healthy
+      app2:
+        condition: service_started
+      app3:
+        condition: service_started
+    ports:
+      - "8080:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/nginx-health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ---------- المتطلب الرابع: RabbitMQ (الطوابير) ----------
+  # hostname ثابت ضروري: RabbitMQ يحفظ بياناته باسم العقدة، فلو تغيّر الاسم مع كل إعادة إنشاء "تضيع" الطوابير
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: "ecommerce"
+      RABBITMQ_DEFAULT_PASS: "ecommerce_pw"
+    ports:
+      - "15672:15672"   # واجهة الإدارة: http://localhost:15672
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq   # الرسائل persistent تبقى حتى لو أُعيد تشغيل RabbitMQ
+      # المتطلب السادس: تفعيل rabbitmq_prometheus => حجم كل طابور على :15692/metrics (يقرؤه Prometheus)
+      - ./monitoring/rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+
+  # ---------- عامل البريد: خدمة مستقلة (Node.js) ----------
+  # المتطلب الخامس: 3 عمّال يتقاسمون نفس الطابور (RabbitMQ يوزع الرسائل بينهم)
+  email-worker:
+    build: ./email-worker
+    deploy:
+      replicas: 3
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped   # إن تعطل يعود وحده (docker compose stop يوقفه فعلاً للتجربة)
+    environment:
+      AMQP_URL: "amqp://ecommerce:ecommerce_pw@rabbitmq:5672"
+      REDIS_URL: "redis://redis:6379"
+      MAX_ATTEMPTS: "5"
+      FAIL_MODE: "${FAIL_MODE:-none}"                # always => كل إرسال يفشل (لتجربة retry و DLQ)
+      # خدمة البريد: افتراضياً Mailpit المحلي. لبريد حقيقي (Gmail / Mailtrap ...) ضع القيم في ملف .env (انظر .env.example)
+      SMTP_HOST: "${SMTP_HOST:-mailpit}"
+      SMTP_PORT: "${SMTP_PORT:-1025}"
+      SMTP_SECURE: "${SMTP_SECURE:-false}"
+      SMTP_USER: "${SMTP_USER:-}"
+      SMTP_PASS: "${SMTP_PASS:-}"
+      MAIL_FROM: "${MAIL_FROM:-Ecommerce <no-reply@ecommerce.local>}"
+      MAIL_FALLBACK_TO: "${MAIL_FALLBACK_TO:-customer@example.com}"   # لمن ليس لحسابه بريد
+      METRICS_PORT: "9100"            # المتطلب السادس: مقاييس العامل لـ Prometheus على :9100/metrics
+    expose:
+      - "9100"
+
+  # ---------- صندوق بريد محلي للتجربة: http://localhost:18025 ----------
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "18025:8025"   # واجهة الويب (18025 لأن Windows يحجز 8025 أحياناً)
+
+  # =====================================================================
+  # المتطلب السادس: المراقبة وتتبّع الأعطال
+  #   Prometheus  http://localhost:19090   يجمع المقاييس + يقيّم قواعد التنبيه
+  #   Alertmanager http://localhost:19093  يرسل التنبيهات بريداً (إلى Mailpit: http://localhost:18025)
+  #   Grafana     http://localhost:3000    اللوحة (بدون تسجيل دخول للعرض، admin/admin للتعديل)
+  # =====================================================================
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=2d
+    volumes:
+      - ./monitoring/prometheus:/etc/prometheus:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "19090:9090"
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    volumes:
+      - ./monitoring/alertmanager:/etc/alertmanager:ro
+    ports:
+      - "19093:9093"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_USER: "admin"
+      GF_SECURITY_ADMIN_PASSWORD: "admin"
+      GF_AUTH_ANONYMOUS_ENABLED: "true"          # العرض بدون تسجيل دخول (Viewer فقط)
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: "/var/lib/grafana/dashboards/ecommerce.json"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
+
+  # ---------- اختبار الضغط k6 (لا يعمل مع up، فقط: docker compose run --rm k6 ...) ----------
+  k6:
+    image: grafana/k6:0.54.0
+    profiles: ["perf"]
+    environment:
+      BASE_URL: "http://nginx"      # عبر موزع الحمل
+    volumes:
+      - ./perf:/perf
+
+volumes:
+  pgdata:
+  pgdata_replica:
+  inventory_pgdata:
+  uploads:
+  rabbitmq_data:
+  prometheus_data:

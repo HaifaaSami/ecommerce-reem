@@ -1,0 +1,109 @@
+-- EXPLAIN ANALYZE (before): PostgreSQL 16، بعد perf/seed.sql (300k طلب، 750k سطر طلب، 20k منتج)
+-- أعد توليده عندك: docker compose exec -T db psql -U ecommerce -d ecommerce -f - < perf/explain.sql > docs/perf/explain-before.txt
+
+Pager usage is off.
+==== Q1: GET /orders/my?sort=createdAt,desc  (طلباتي، الأحدث أولاً)
+                                              QUERY PLAN                                               
+-------------------------------------------------------------------------------------------------------
+ Limit (actual time=0.134..0.136 rows=10 loops=1)
+   Buffers: shared hit=118
+   ->  Sort (actual time=0.134..0.134 rows=10 loops=1)
+         Sort Key: created_at DESC
+         Sort Method: top-N heapsort  Memory: 26kB
+         Buffers: shared hit=118
+         ->  Bitmap Heap Scan on orders o (actual time=0.038..0.100 rows=150 loops=1)
+               Recheck Cond: (customer_id = 7)
+               Heap Blocks: exact=109
+               Buffers: shared hit=115
+               ->  Bitmap Index Scan on idx_order_customer (actual time=0.023..0.023 rows=300 loops=1)
+                     Index Cond: (customer_id = 7)
+                     Buffers: shared hit=6
+ Planning:
+   Buffers: shared hit=27
+ Planning Time: 0.072 ms
+ Execution Time: 0.147 ms
+(17 rows)
+
+==== Q2: أصناف طلب واحد (هذا الاستعلام يتكرر مرة لكل طلب في الصفحة = N+1)
+                                      QUERY PLAN                                      
+--------------------------------------------------------------------------------------
+ Gather (actual time=0.248..26.087 rows=2 loops=1)
+   Workers Planned: 2
+   Workers Launched: 2
+   Buffers: shared hit=5494 read=21
+   ->  Parallel Seq Scan on order_items i (actual time=11.260..18.320 rows=1 loops=3)
+         Filter: (order_id = 901)
+         Rows Removed by Filter: 249999
+         Buffers: shared hit=5494 read=21
+ Planning:
+   Buffers: shared hit=23
+ Planning Time: 0.057 ms
+ Execution Time: 26.096 ms
+(12 rows)
+
+==== Q3: أصناف كل طلبات الصفحة باستعلام واحد (بعد حل N+1 بـ batch fetch)
+                                                  QUERY PLAN                                                   
+---------------------------------------------------------------------------------------------------------------
+ Gather (actual time=0.861..106.343 rows=137 loops=1)
+   Workers Planned: 2
+   Params Evaluated: $0
+   Workers Launched: 2
+   Buffers: shared hit=5627
+   InitPlan 1 (returns $0)
+     ->  Limit (actual time=0.149..0.156 rows=50 loops=1)
+           Buffers: shared hit=112
+           ->  Sort (actual time=0.148..0.152 rows=50 loops=1)
+                 Sort Key: orders.created_at DESC
+                 Sort Method: top-N heapsort  Memory: 28kB
+                 Buffers: shared hit=112
+                 ->  Bitmap Heap Scan on orders (actual time=0.030..0.117 rows=150 loops=1)
+                       Recheck Cond: (customer_id = 7)
+                       Heap Blocks: exact=109
+                       Buffers: shared hit=112
+                       ->  Bitmap Index Scan on idx_order_customer (actual time=0.015..0.016 rows=300 loops=1)
+                             Index Cond: (customer_id = 7)
+                             Buffers: shared hit=3
+   ->  Parallel Seq Scan on order_items i (actual time=64.732..99.536 rows=46 loops=3)
+         Filter: (order_id = ANY ($0))
+         Rows Removed by Filter: 249954
+         Buffers: shared hit=5515
+ Planning Time: 0.076 ms
+ Execution Time: 106.370 ms
+(25 rows)
+
+==== Q4: GET /products?category=Category-07  (عدّ النتائج لتقسيم الصفحات)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Aggregate (actual time=3.907..3.908 rows=1 loops=1)
+   Buffers: shared hit=337
+   ->  Seq Scan on products p (actual time=0.009..3.881 rows=500 loops=1)
+         Filter: (upper((category)::text) = 'CATEGORY-07'::text)
+         Rows Removed by Filter: 19500
+         Buffers: shared hit=337
+ Planning:
+   Buffers: shared hit=35 read=2
+ Planning Time: 0.214 ms
+ Execution Time: 3.925 ms
+(10 rows)
+
+==== Q5: GET /orders?sort=createdAt,desc&size=50  (المسؤول: كل الطلبات، الأحدث أولاً)
+                                           QUERY PLAN                                            
+-------------------------------------------------------------------------------------------------
+ Limit (actual time=39.111..42.213 rows=50 loops=1)
+   Buffers: shared hit=5708 read=190
+   ->  Gather Merge (actual time=39.109..42.206 rows=50 loops=1)
+         Workers Planned: 2
+         Workers Launched: 2
+         Buffers: shared hit=5708 read=190
+         ->  Sort (actual time=33.460..33.467 rows=45 loops=3)
+               Sort Key: created_at DESC
+               Sort Method: top-N heapsort  Memory: 30kB
+               Buffers: shared hit=5708 read=190
+               Worker 0:  Sort Method: top-N heapsort  Memory: 30kB
+               Worker 1:  Sort Method: top-N heapsort  Memory: 31kB
+               ->  Parallel Seq Scan on orders o (actual time=0.832..17.811 rows=100000 loops=3)
+                     Buffers: shared hit=5594 read=190
+ Planning Time: 0.044 ms
+ Execution Time: 42.231 ms
+(16 rows)
+

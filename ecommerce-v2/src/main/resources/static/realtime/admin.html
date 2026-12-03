@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>لوحة المسؤول</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>لوحة المسؤول: الطلبات لحظياً</h1>
+  <span id="conn" class="muted"><span class="dot"></span>غير متصل</span>
+  <span id="who" class="who"></span>
+</header>
+<main>
+  <section class="card" id="loginCard">
+    <h2>تسجيل دخول المسؤول</h2>
+    <div class="row">
+      <input id="u" placeholder="اسم المستخدم" value="admin" autocomplete="username">
+      <input id="p" type="password" placeholder="كلمة المرور" autocomplete="current-password">
+      <button id="loginBtn">دخول</button>
+    </div>
+    <p id="loginErr" class="error"></p>
+  </section>
+
+  <section class="card" id="ordersCard" hidden>
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">أحدث الطلبات</h2>
+      <span class="muted">طلبات جديدة منذ فتح الصفحة: <b id="newCount">0</b></span>
+    </div>
+    <table>
+      <thead><tr><th>#</th><th>الزبون</th><th>الإجمالي</th><th>الوقت</th><th>الحالة</th><th>إجراء</th></tr></thead>
+      <tbody id="orders"></tbody>
+    </table>
+  </section>
+
+  <section class="card" id="logCard" hidden>
+    <h2>سجل الأحداث اللحظية</h2>
+    <div id="log" class="log"></div>
+  </section>
+</main>
+<script src="stomp-mini.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+let stomp = null, newCount = 0;
+const NEXT = { PENDING: ['CONFIRMED', 'CANCELLED'], CONFIRMED: ['SHIPPED', 'CANCELLED'], SHIPPED: ['DELIVERED'], DELIVERED: [], CANCELLED: [] };
+const ACTION_AR = { CONFIRMED: 'موافقة', SHIPPED: 'شحن', DELIVERED: 'تسليم', CANCELLED: 'إلغاء' };
+
+function setConn(on, text) { $('conn').innerHTML = ''; $('conn').append(el('span', { class: 'dot' + (on ? ' on' : '') }), text); }
+function log(text) { const l = $('log'); l.prepend(el('div', {}, new Date().toLocaleTimeString('en-GB') + '  ' + text)); }
+
+async function doLogin() {
+  $('loginErr').textContent = '';
+  try {
+    const me = await api.login($('u').value.trim(), $('p').value);
+    $('who').textContent = me.sub + ' (' + me.role + ')';
+    await connectWs();                      // الخادم يرفض الاشتراك إن لم يكن ADMIN
+    $('loginCard').hidden = true;
+    $('ordersCard').hidden = false; $('logCard').hidden = false;
+    await loadRecent();
+  } catch (e) { $('loginErr').textContent = e.message; if (stomp) stomp.close(); }
+}
+
+function connectWs() {
+  return new Promise(async (resolve, reject) => {
+    stomp = new MiniStomp(api.token);
+    stomp.onClose = () => { setConn(false, 'انقطع الاتصال'); setTimeout(() => connectWs().catch(() => {}), 3000); };
+    try { await stomp.connect(); } catch (e) { return reject(e); }
+    // إن لم يكن المستخدم مسؤولاً يرد الخادم بـ ERROR خلال لحظات
+    const t = setTimeout(() => { setConn(true, 'متصل لحظياً'); log('subscribed to /topic/admin/orders'); resolve(); }, 700);
+    stomp.onError = (m) => { clearTimeout(t); stomp.onClose = null; setConn(false, 'مرفوض'); reject(new Error('رفض الخادم: ' + m)); };
+    stomp.subscribe('/topic/admin/orders', onEvent);
+  });
+}
+
+async function loadRecent() {
+  const page = await api.call('GET', '/orders?sort=createdAt,desc&size=20');
+  $('orders').innerHTML = '';
+  for (const o of page.content) upsertRow({ orderId: o.id, customerId: o.customerId, customerUsername: null,
+    status: o.status, totalAmount: o.totalAmount, createdAt: o.createdAt }, false);
+}
+
+function onEvent(e) {
+  if (e.type === 'ORDER_CREATED') {
+    newCount++; $('newCount').textContent = newCount;
+    log(`NEW order #${e.orderId} by ${e.customerUsername}, total ${Number(e.totalAmount).toFixed(2)}`);
+  } else {
+    log(`order #${e.orderId}: ${e.previousStatus} -> ${e.status}`);
+  }
+  upsertRow(e, true);
+}
+
+function upsertRow(o, flash) {
+  let row = $('o-' + o.orderId);
+  const customer = o.customerUsername || ('#' + o.customerId);
+  const cells = [
+    el('td', {}, o.orderId),
+    el('td', {}, customer),
+    el('td', {}, Number(o.totalAmount).toFixed(2)),
+    el('td', {}, new Date(o.createdAt).toLocaleTimeString('en-GB')),
+    el('td', {}, el('span', { class: 'badge ' + o.status }, STATUS_AR[o.status] || o.status)),
+    el('td', {}, ...NEXT[o.status].map((s) => el('button', {
+      class: 'small' + (s === 'CANCELLED' ? ' secondary' : ''), onclick: () => change(o.orderId, s),
+    }, ACTION_AR[s]))),
+  ];
+  if (row) {
+    if (!o.customerUsername) cells[1] = row.children[1].cloneNode(true);
+    row.replaceChildren(...cells);
+  } else {
+    row = el('tr', { id: 'o-' + o.orderId }, ...cells);
+    $('orders').prepend(row);
+  }
+  if (flash) { row.classList.remove('flash'); void row.offsetWidth; row.classList.add('flash'); }
+}
+
+async function change(id, status) {
+  try { await api.call('PATCH', `/orders/${id}/status`, { status }); }  // التحديث يصل عبر WebSocket للجميع
+  catch (e) { log('ERROR: ' + e.message); }
+}
+
+$('loginBtn').onclick = doLogin;
+$('p').addEventListener('keydown', (e) => { if (e.key === 'Enter') doLogin(); });
+</script>
+</body>
+</html>

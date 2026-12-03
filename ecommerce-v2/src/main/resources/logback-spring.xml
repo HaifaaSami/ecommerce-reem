@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  المتطلب السادس: السجلات بصيغة JSON (سطر = كائن JSON) إلى stdout، فتجمعها Docker (docker compose logs).
+  كل سطر يحمل: ts, level, service, instance, correlationId, msg, logger, thread, user (+ error/stack).
+  التشغيل المحلي بملف h2 (run-h2.bat) يبقى بالشكل النصي المعتاد ليسهل قراءته.
+-->
+<configuration>
+    <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
+    <springProperty scope="context" name="INSTANCE" source="app.instance-name" defaultValue="local"/>
+
+    <include resource="org/springframework/boot/logging/logback/console-appender.xml"/>
+
+    <springProfile name="h2">
+        <root level="INFO">
+            <appender-ref ref="CONSOLE"/>
+        </root>
+    </springProfile>
+
+    <springProfile name="!h2">
+        <appender name="JSON" class="ch.qos.logback.core.ConsoleAppender">
+            <encoder class="ch.qos.logback.core.encoder.LayoutWrappingEncoder">
+                <charset>UTF-8</charset>
+                <layout class="ecommerce.observability.JsonLogLayout">
+                    <service>ecommerce-app</service>
+                    <instance>${INSTANCE}</instance>
+                </layout>
+            </encoder>
+        </appender>
+        <root level="INFO">
+            <appender-ref ref="JSON"/>
+        </root>
+    </springProfile>
+</configuration>

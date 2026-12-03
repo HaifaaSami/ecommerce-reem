@@ -1,0 +1,19 @@
+# المتطلب السادس: Alertmanager يستلم التنبيهات من Prometheus ويرسلها بريداً (إلى Mailpit المحلي:
+# http://localhost:18025)، مرة عند البدء (FIRING) ومرة عند الحل (RESOLVED).
+global:
+  smtp_smarthost: 'mailpit:1025'
+  smtp_from: 'alertmanager@ecommerce.local'
+  smtp_require_tls: false
+
+route:
+  receiver: ops-email
+  group_by: ['alertname', 'instance']
+  group_wait: 5s          # أول بريد بعد 5 ثوانٍ من بدء التنبيه
+  group_interval: 30s
+  repeat_interval: 1h
+
+receivers:
+  - name: ops-email
+    email_configs:
+      - to: 'ops@ecommerce.local'
+        send_resolved: true

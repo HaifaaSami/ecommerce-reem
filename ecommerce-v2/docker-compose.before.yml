@@ -1,0 +1,18 @@
+# المتطلب الثالث - وضع "قبل التحسين" (للقياس فقط): نفس الكود، مع إطفاء كل تحسينات الأداء.
+#   docker compose -f docker-compose.yml -f docker-compose.before.yml up -d
+# للرجوع إلى "بعد":
+#   docker compose up -d
+x-before-perf: &before-perf
+  DB_PERF_INDEXES: "false"   # يحذف الفهارس الجديدة عند الإقلاع
+  BATCH_FETCH_SIZE: "1"      # N+1: استعلام أصناف لكل طلب
+  DB_REPLICA_URL: ""         # كل القراءات من الأساسية
+  CACHE_ENABLED: "false"     # بلا Redis
+  ETAG_ENABLED: "false"      # بلا ETag/304
+
+services:
+  app1:
+    environment: *before-perf
+  app2:
+    environment: *before-perf
+  app3:
+    environment: *before-perf

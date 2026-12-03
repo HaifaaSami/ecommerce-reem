@@ -1,0 +1,68 @@
+// العقد المشترك بين التطبيق الأساسي (Spring Boot) وخدمة المستودع (Laravel).
+// كلا الطرفين يولّد منه الكود: Java من هذا الملف مباشرة، و PHP داخل صورة المستودع.
+syntax = "proto3";
+
+package inventory;
+
+option java_multiple_files = true;
+option java_package = "ecommerce.inventory.grpc";
+option php_namespace = "App\\Grpc";
+
+service InventoryService {
+  // 1) معرفة الكمية: كم بقي من هذه المنتجات؟ (نداء واحد لعدة منتجات)
+  rpc GetQuantity(GetQuantityRequest) returns (GetQuantityResponse);
+  // 2) حجز الكمية: كل منتجات الطلب في نداء واحد (إما تُحجز كلها أو لا شيء)
+  rpc ReserveStock(ReserveStockRequest) returns (ReserveStockResponse);
+  // 3) إرجاع الكمية: إعادة ما حُجز إذا فشل الطلب أو أُلغي (آمن للتكرار)
+  rpc ReleaseStock(ReleaseStockRequest) returns (ReleaseStockResponse);
+  // 4) تحديد الكمية: إدارة المخزون من واجهة المسؤول (تحديد الكمية المتوفرة لمنتج)
+  rpc SetStock(SetStockRequest) returns (SetStockResponse);
+}
+
+message GetQuantityRequest {
+  repeated int64 product_ids = 1;
+}
+
+message ProductQuantity {
+  int64 product_id = 1;
+  int32 quantity = 2;
+}
+
+message GetQuantityResponse {
+  repeated ProductQuantity quantities = 1;
+}
+
+message StockItem {
+  int64 product_id = 1;
+  int32 quantity = 2;
+}
+
+message ReserveStockRequest {
+  string reservation_id = 1;   // معرّف فريد للحجز (UUID) يولّده التطبيق
+  repeated StockItem items = 2;
+}
+
+message ReserveStockResponse {
+  bool success = 1;
+  string message = 2;
+  int64 failed_product_id = 3; // أول منتج لم تكفِ كميته (عند الرفض)
+  int32 available = 4;         // الكمية المتوفرة منه
+}
+
+message ReleaseStockRequest {
+  string reservation_id = 1;
+}
+
+message ReleaseStockResponse {
+  bool released = 1;
+  string message = 2;
+}
+
+message SetStockRequest {
+  int64 product_id = 1;
+  int32 quantity = 2;          // الكمية الجديدة المتوفرة (>= 0)
+}
+
+message SetStockResponse {
+  int32 quantity = 1;          // الكمية بعد التحديث
+}

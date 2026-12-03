@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>متابعة الطلب</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>متابعة الطلب (الزبون)</h1>
+  <span id="conn" class="muted"><span class="dot"></span>غير متصل</span>
+  <span id="who" class="who"></span>
+</header>
+<main>
+  <section class="card" id="loginCard">
+    <h2>تسجيل الدخول</h2>
+    <div class="row">
+      <input id="u" placeholder="اسم المستخدم" autocomplete="username">
+      <input id="p" type="password" placeholder="كلمة المرور" autocomplete="current-password">
+      <button id="loginBtn">دخول</button>
+    </div>
+    <p class="muted">ليس لديك حساب؟ سجّل عبر <code>POST /api/v1/auth/register</code> (مع حقل email ليصلك بريد التأكيد).</p>
+    <p id="loginErr" class="error"></p>
+  </section>
+
+  <section class="card" id="app" hidden>
+    <h2>طلب جديد</h2>
+    <div class="row">
+      <input id="pid" type="number" placeholder="رقم المنتج" style="width:130px">
+      <input id="qty" type="number" value="1" min="1" style="width:80px">
+      <button id="orderBtn">أنشئ الطلب</button>
+      <span id="orderMsg" class="muted"></span>
+    </div>
+  </section>
+
+  <section class="card" id="trackCard" hidden>
+    <h2>الطلب <span id="tId"></span></h2>
+    <p>الحالة الآن: <span id="tStatus" class="badge big">—</span></p>
+    <p class="muted">تتغير هذه الحالة وحدها لحظة تغييرها من المسؤول، بدون تحديث الصفحة.</p>
+    <ul id="timeline" class="timeline"></ul>
+  </section>
+
+  <section class="card" id="mineCard" hidden>
+    <h2>طلباتي</h2>
+    <table><thead><tr><th>#</th><th>الحالة</th><th>الإجمالي</th><th>التاريخ</th><th></th></tr></thead>
+      <tbody id="mine"></tbody></table>
+  </section>
+
+  <section class="card" id="permCard" hidden>
+    <h2>اختبار الصلاحيات</h2>
+    <div class="row">
+      <input id="otherId" type="number" placeholder="رقم طلب زبون آخر" style="width:170px">
+      <button class="secondary" id="probeOther">اشترك في طلب غيري</button>
+      <button class="secondary" id="probeAdmin">اشترك في قناة المسؤول</button>
+    </div>
+    <ul id="perm" class="timeline"></ul>
+  </section>
+</main>
+<script src="stomp-mini.js"></script>
+<script>
+let stomp = null, me = null, trackedSub = null, trackedId = null;
+const $ = (id) => document.getElementById(id);
+
+function setConn(on, text) {
+  $('conn').innerHTML = '';
+  $('conn').append(el('span', { class: 'dot' + (on ? ' on' : '') }), text);
+}
+
+async function doLogin() {
+  $('loginErr').textContent = '';
+  try {
+    me = await api.login($('u').value.trim(), $('p').value);
+    $('who').textContent = me.sub + ' (' + me.role + ')';
+    $('loginCard').hidden = true;
+    ['app', 'mineCard', 'permCard'].forEach((i) => ($(i).hidden = false));
+    await connectWs();
+    await loadMine();
+    const fromUrl = new URLSearchParams(location.search).get('order');
+    if (fromUrl) track(Number(fromUrl));
+  } catch (e) { $('loginErr').textContent = e.message; }
+}
+
+async function connectWs() {
+  stomp = new MiniStomp(api.token);
+  stomp.onClose = () => { setConn(false, 'انقطع الاتصال'); setTimeout(reconnect, 3000); };
+  stomp.onError = (m) => addLine('timeline', 'رفض الخادم: ' + m, 'deny');
+  await stomp.connect();
+  setConn(true, 'متصل لحظياً');
+}
+
+async function reconnect() {
+  try { await connectWs(); if (trackedId) track(trackedId, true); } catch (e) { setTimeout(reconnect, 3000); }
+}
+
+async function loadMine() {
+  const page = await api.call('GET', '/orders/my?sort=createdAt,desc&size=10');
+  const body = $('mine'); body.innerHTML = '';
+  for (const o of page.content) {
+    body.append(el('tr', { id: 'mine-' + o.id },
+      el('td', {}, o.id),
+      el('td', {}, el('span', { class: 'badge ' + o.status }, STATUS_AR[o.status] || o.status)),
+      el('td', {}, Number(o.totalAmount).toFixed(2)),
+      el('td', {}, new Date(o.createdAt).toLocaleString('en-GB')),
+      el('td', {}, el('button', { class: 'small secondary', onclick: () => track(o.id) }, 'تابع'))));
+  }
+}
+
+async function track(id, silent) {
+  try {
+    const o = await api.call('GET', '/orders/' + id);   // الحالة الحالية أولاً (REST)
+    trackedId = id;
+    $('trackCard').hidden = false;
+    $('tId').textContent = '#' + id;
+    showStatus(o.status);
+    if (!silent) { $('timeline').innerHTML = ''; addLine('timeline', 'بدأت المتابعة. الحالة: ' + (STATUS_AR[o.status] || o.status)); }
+    // ثم التحديثات اللحظية (WebSocket). الخادم يرفض إن لم يكن الطلب لك
+    if (!silent) stomp.unsubscribe(trackedSub);
+    trackedSub = stomp.subscribe('/topic/orders/' + id, (u) => {
+      showStatus(u.status);
+      addLine('timeline', timeOf(u.at) + '  ' + (u.previousStatus ? (STATUS_AR[u.previousStatus] + ' ← ') : '')
+        + (STATUS_AR[u.status] || u.status), 'pass');
+      const row = $('mine-' + id);
+      if (row) { row.children[1].innerHTML = ''; row.children[1].append(el('span', { class: 'badge ' + u.status }, STATUS_AR[u.status])); row.classList.remove('flash'); void row.offsetWidth; row.classList.add('flash'); }
+    });
+    history.replaceState(null, '', '?order=' + id);
+  } catch (e) { addLine('timeline', 'خطأ: ' + e.message, 'deny'); $('trackCard').hidden = false; }
+}
+
+function showStatus(s) {
+  const b = $('tStatus');
+  b.className = 'badge big ' + s;
+  b.textContent = STATUS_AR[s] || s;
+}
+
+function addLine(listId, text, cls) {
+  $(listId).prepend(el('li', cls ? { class: cls } : {}, text));
+}
+
+async function createOrder() {
+  $('orderMsg').textContent = '';
+  const t0 = performance.now();
+  try {
+    const o = await api.call('POST', '/orders', { items: [{ productId: Number($('pid').value), quantity: Number($('qty').value) }] });
+    const ms = Math.round(performance.now() - t0);
+    $('orderMsg').textContent = `تم إنشاء الطلب #${o.id} خلال ${ms}ms (البريد يُرسل في الخلفية)`;
+    await loadMine();
+    track(o.id);
+  } catch (e) { $('orderMsg').textContent = 'خطأ: ' + e.message; }
+}
+
+async function probe(dest) {
+  const r = await probeSubscription(api.token, dest);
+  addLine('perm', (r.allowed ? '✔ مسموح: ' : '✘ مرفوض: ') + dest + '  (' + r.reason + ')', r.allowed ? 'pass' : 'deny');
+}
+
+$('loginBtn').onclick = doLogin;
+$('p').addEventListener('keydown', (e) => { if (e.key === 'Enter') doLogin(); });
+$('orderBtn').onclick = createOrder;
+$('probeOther').onclick = () => probe('/topic/orders/' + Number($('otherId').value));
+$('probeAdmin').onclick = () => probe('/topic/admin/orders');
+</script>
+</body>
+</html>

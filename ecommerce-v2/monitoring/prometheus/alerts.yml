@@ -1,0 +1,83 @@
+# المتطلب السادس: قواعد التنبيه. "for" = كم يجب أن يستمر الشرط قبل أن يصبح التنبيه FIRING
+# (يمنع الإنذار الكاذب من لحظة عابرة). القيم قصيرة لنراها بسرعة في العرض.
+groups:
+  - name: ecommerce
+    rules:
+      # ---------- إيقاف خدمة ----------
+      - alert: AppInstanceDown
+        expr: up{job="ecommerce-app"} == 0
+        for: 15s
+        labels: {severity: critical}
+        annotations:
+          summary: "App instance {{ $labels.instance }} is down"
+          description: "Prometheus cannot reach {{ $labels.instance }} for 15s. Nginx keeps sending traffic to the other instances."
+
+      - alert: EmailWorkersDown
+        expr: (count(up{job="email-worker"} == 1) or vector(0)) < 3
+        for: 15s
+        labels: {severity: warning}
+        annotations:
+          summary: "Only {{ $value }} of 3 email workers are running"
+          description: "Emails are not lost (they wait in RabbitMQ), but they are sent more slowly or not at all."
+
+      - alert: RabbitMQDown
+        expr: up{job="rabbitmq"} == 0
+        for: 15s
+        labels: {severity: critical}
+        annotations:
+          summary: "RabbitMQ is down"
+          description: "Order events stay in the outbox table until RabbitMQ is back."
+
+      # ---------- امتلاء الطابور ----------
+      - alert: EmailQueueBacklog
+        expr: sum(rabbitmq_queue_messages_ready{queue="email.order-created"}) > 10
+        for: 20s
+        labels: {severity: warning}
+        annotations:
+          summary: "Email queue is filling up: {{ $value }} messages waiting"
+          description: "Workers are not keeping up (stopped, slow SMTP, or a traffic spike)."
+
+      - alert: DeadLetterQueueNotEmpty
+        expr: sum(rabbitmq_queue_messages_ready{queue="email.order-created.dlq"}) > 0
+        for: 10s
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value }} email(s) failed 5 times and are in the DLQ"
+          description: "Check the reason (x-last-error) and replay them with email-worker/replay-dlq.js."
+
+      - alert: OutboxBacklog
+        expr: max(ecommerce_outbox_pending) > 20
+        for: 30s
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value }} order events are not published to RabbitMQ yet"
+
+      # ---------- ارتفاع الأخطاء ----------
+      - alert: HighErrorRate
+        expr: |
+          sum(rate(http_server_requests_seconds_count{job="ecommerce-app", status=~"5.."}[1m]))
+            /
+          sum(rate(http_server_requests_seconds_count{job="ecommerce-app", uri!~"/actuator.*"}[1m]))
+            > 0.05
+        for: 20s
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of requests fail with 5xx"
+          description: "More than 5% of the API requests return a server error in the last minute."
+
+      - alert: InventoryServiceErrors
+        expr: sum(rate(ecommerce_grpc_client_seconds_count{status!="OK"}[1m])) > 0
+        for: 10s
+        labels: {severity: critical}
+        annotations:
+          summary: "gRPC calls to the warehouse service are failing"
+          description: "Orders cannot reserve stock (the app answers 503)."
+
+      - alert: HighLatencyP95
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(http_server_requests_seconds_bucket{job="ecommerce-app", uri!~"/actuator.*"}[1m]))) > 1
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "p95 response time is {{ $value | humanizeDuration }}"

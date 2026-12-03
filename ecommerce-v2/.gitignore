@@ -1,0 +1,11 @@
+target/
+.idea/
+*.iml
+data/
+out/
+.vscode/
+.DS_Store
+
+# أسرار SMTP المحلية (لا تُرفع للمستودع)
+.env
+.trace.log

@@ -1,0 +1,25 @@
+# المتطلب الخامس - "قبل الإصلاح": نفس الكود مع إعادة المشاكل الخفية، لإثباتها ثم إثبات حلّها.
+#   docker compose -f docker-compose.yml -f docker-compose.scale-before.yml up -d
+#   bash scale/problems-test.sh
+# للرجوع إلى "بعد":
+#   docker compose up -d
+x-scale-before: &scale-before
+  LOGIN_ATTEMPTS_STORE: "memory"       # عدّاد محاولات الدخول في ذاكرة كل نسخة
+  FORWARD_HEADERS_STRATEGY: "none"     # النسخة ترى IP الـ Nginx بدل IP العميل
+  SERVER_SHUTDOWN: "immediate"         # docker stop يقطع الطلبات الجارية
+
+services:
+  app1:
+    environment: *scale-before
+    volumes: ["uploads_app1:/app/data"]  # كل نسخة لها قرصها الخاص للصور
+  app2:
+    environment: *scale-before
+    volumes: ["uploads_app2:/app/data"]
+  app3:
+    environment: *scale-before
+    volumes: ["uploads_app3:/app/data"]
+
+volumes:
+  uploads_app1:
+  uploads_app2:
+  uploads_app3:

@@ -1,0 +1,18 @@
+version: "3"
+
+server:
+  command: "php grpc-worker.php"
+  relay: pipes
+
+grpc:
+  listen: "tcp://0.0.0.0:9090"
+  proto:
+    - "proto/inventory.proto"
+  pool:
+    num_workers: 2
+    allocate_timeout: 10s
+    destroy_timeout: 10s
+
+logs:
+  mode: production
+  level: info

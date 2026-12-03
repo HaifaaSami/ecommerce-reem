@@ -1,0 +1,42 @@
+# المتطلب السادس: Prometheus يجمع المقاييس من كل الخدمات كل 5 ثوانٍ (pull)
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s      # قواعد التنبيه تُفحص كل 5 ثوانٍ
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['alertmanager:9093']
+
+scrape_configs:
+  # نسخ التطبيق الثلاث: كل نسخة لوحدها (وليس عبر Nginx) => نعرف أرقام كل نسخة، ونعرف أي نسخة توقفت
+  - job_name: ecommerce-app
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ['app1:8080', 'app2:8080', 'app3:8080']
+    relabel_configs:
+      - source_labels: [__address__]       # instance="app1" بدل "app1:8080"
+        regex: '([^:]+):\d+'
+        target_label: instance
+        replacement: '$1'
+
+  # عمّال البريد (3 نسخ من نفس الخدمة): DNS الخاص بـ Docker يعيد عناوين كل النسخ الشغالة
+  - job_name: email-worker
+    dns_sd_configs:
+      - names: ['email-worker']
+        type: A
+        port: 9100
+        refresh_interval: 5s
+
+  # RabbitMQ: حجم كل طابور (per-object = رقم لكل طابور وليس مجموعاً)
+  - job_name: rabbitmq
+    metrics_path: /metrics/per-object
+    static_configs:
+      - targets: ['rabbitmq:15692']
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ['localhost:9090']
